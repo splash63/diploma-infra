@@ -1,0 +1,47 @@
+grafana:
+  enabled: true
+  service:
+    type: ClusterIP
+    port: 80
+  defaultDashboardsEnabled: true
+  grafana.ini:
+    auth.anonymous:
+      enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+prometheus:
+  prometheusSpec:
+    retention: 12h
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        memory: 2Gi
+    replicas: 1
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+nodeExporter:
+  enabled: true
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeStateMetrics:
+  enabled: true
+prometheusOperator:
+  enabled: true

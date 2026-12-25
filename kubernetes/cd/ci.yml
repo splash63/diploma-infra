@@ -1,0 +1,96 @@
+name: Build and publish diploma-app
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      IMAGE: docker.io/splash63/diploma-app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: |
+          docker build --pull --tag "$IMAGE:sha-$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" .
+
+      - name: Test nginx and application
+        run: |
+          image="$IMAGE:sha-$GITHUB_SHA"
+          docker run --rm "$image" nginx -t
+          docker run -d --name test-app -p 127.0.0.1:8080:80 "$image"
+          cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker logs test-app
+            fi
+            docker rm -f test-app
+          }
+          trap cleanup EXIT
+
+          for attempt in {1..30}; do
+            if response=$(curl -fsS --max-time 2 http://127.0.0.1:8080/healthz) && [[ "$response" == ok ]]; then
+              break
+            fi
+            if [[ "$attempt" == 30 || "$(docker inspect -f '{{.State.Running}}' test-app)" != true ]]; then
+              echo "::error::nginx did not become ready"
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 5 http://127.0.0.1:8080/ | grep -Fi '<html'
+
+      - name: Push to Docker Hub
+        shell: bash
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login --username splash63 --password-stdin
+          trap 'docker logout' EXIT
+          image="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$image"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || {
+              echo 'Git tag is not a valid Docker tag' >&2
+              exit 1
+            }
+            docker tag "$image" "$IMAGE:$GITHUB_REF_NAME"
+            docker push "$IMAGE:$GITHUB_REF_NAME"
+          fi
+
+  deploy:
+    needs: publish
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: diploma
+    concurrency:
+      group: diploma-production
+      cancel-in-progress: false
+    steps:
+      - name: Deploy published tag and verify rollout
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          chmod 600 "$dir/key"
+          printf '%s\n' "$DEPLOY_HOST_KEY" > "$dir/known_hosts"
+          ssh -T -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
+            -o ConnectTimeout=15 diploma-deploy@155.212.128.141 "$GITHUB_REF_NAME"
